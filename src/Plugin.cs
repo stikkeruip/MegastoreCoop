@@ -4,6 +4,7 @@ using HarmonyLib;
 using MegastoreCoop.Game;
 using MegastoreCoop.Net.Core;
 using MegastoreCoop.Net.Modules;
+using MegastoreCoop.Net.Players;
 using MegastoreCoop.Net.Session;
 using MegastoreCoop.Net.Transport;
 using UnityEngine;
@@ -36,9 +37,10 @@ namespace MegastoreCoop
             Log = Logger;
             Log.LogInfo($"{Name} v{Version} loaded.");
 
-            // Harmony is ready for when we start patching game methods (avatars onward).
+            // Harmony patches live in Game/Patches (currently: the Step 4 save guard).
             _harmony = new Harmony(Guid);
             _harmony.PatchAll();
+            Log.LogInfo($"SaveGuard armed on {Game.Patches.SaveGuardPatch.Armed} save-system methods.");
 
             // --- build the network stack (the only place concrete types are wired) ---
             var transport = new SteamP2PTransport(Logger);
@@ -51,7 +53,7 @@ namespace MegastoreCoop
 
             _net = new NetManager(transport, lobby, Logger);
             _net.Modules.Add(new HandshakeModule());
-            // _net.Modules.Add(new AvatarModule());     // Step 5–7 (the milestone)
+            _net.Modules.Add(new AvatarModule(SampleLocalPlayer, RemoteAvatarBody.Create));
             // _net.Modules.Add(new EconomyModule());    // future — one line, no core edits
             _net.Initialize();
 
@@ -81,6 +83,7 @@ namespace MegastoreCoop
             {
                 if (kb.f7Key.wasPressedThisFrame) _net.StartHost();
                 if (kb.f8Key.wasPressedThisFrame) _net.Leave();
+                if (kb.f9Key.wasPressedThisFrame) DebugFakeFriend.Toggle(Log);   // solo avatar test
             }
 
             // Watch for the local player appearing/disappearing (store entry/exit).
@@ -88,6 +91,20 @@ namespace MegastoreCoop
 
             // Drain incoming packets + tick modules, once per frame, on the main thread.
             _net.Pump(Time.deltaTime);
+        }
+
+        /// <summary>The avatar module's window onto the game — wired here, at the edge.</summary>
+        private static bool SampleLocalPlayer(out Vector3 position, out float yaw)
+        {
+            if (GameRefs.TryGetLocalPlayer(out var t))
+            {
+                position = t.position;
+                yaw = t.eulerAngles.y;
+                return true;
+            }
+            position = Vector3.zero;
+            yaw = 0f;
+            return false;
         }
 
         private void OnDestroy()
