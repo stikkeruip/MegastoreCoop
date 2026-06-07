@@ -1,0 +1,54 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Loopback test harness — runs the WHOLE netcode stack (router, serialization, modules,
+    handshake, registry, NetManager) in one console process with a fake transport+session.
+    No game. No Steam. Run it with:
+
+        dotnet run -''-project C:\Users\uipko\dev\MegastoreCoop\tests
+
+    (two dashes before "project" — written oddly here only because XML comments can't
+    contain a real double-dash)
+
+    It compiles the SAME src/Net sources as the mod (so there is never a copy to drift),
+    but NOT Plugin.cs — the BepInEx entry point stays out of the test world.
+
+    NOTE: if the harness ever crashes at startup around ManualLogSource (BepInEx.dll is
+    an old .NET 3.5 assembly), change TargetFramework below to net48 and run again.
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>MegastoreCoop.Tests</AssemblyName>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+
+    <GameDir>P:\SteamLibrary\steamapps\common\Megastore Simulator</GameDir>
+    <ManagedDir>$(GameDir)\Megastore Simulator_Data\Managed</ManagedDir>
+    <BepInExCore>$(GameDir)\BepInEx\core</BepInExCore>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Compile the mod's netcode sources directly (everything under src/Net, never Plugin.cs). -->
+    <Compile Include="..\src\Net\**\*.cs" LinkBase="NetUnderTest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Private=true copies these next to the test exe so they can actually load at runtime. -->
+    <Reference Include="BepInEx">
+      <HintPath>$(BepInExCore)\BepInEx.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(ManagedDir)\UnityEngine.CoreModule.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="com.rlabrecque.steamworks.net">
+      <HintPath>$(ManagedDir)\com.rlabrecque.steamworks.net.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+
+</Project>

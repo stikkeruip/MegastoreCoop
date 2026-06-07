@@ -1,0 +1,75 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Megastore Coop — BepInEx 5 plugin (Unity 6 Mono).
+
+    BEFORE FIRST BUILD: install Tobey's BepInEx pack into the game folder and run the game once,
+    so that BepInEx/core/BepInEx.dll and 0Harmony.dll exist. Otherwise the references below won't resolve.
+
+    If your game is installed somewhere other than the path below, edit <GameDir>.
+  -->
+
+  <PropertyGroup>
+    <!-- Unity 6's own DLLs are built against .NET Standard 2.1, so the plugin must match (else CS1705). -->
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <AssemblyName>MegastoreCoop</AssemblyName>
+    <Product>Megastore Coop</Product>
+    <Version>0.1.0</Version>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+
+    <!-- ===== EDIT THIS if your install path differs ===== -->
+    <GameDir>P:\SteamLibrary\steamapps\common\Megastore Simulator</GameDir>
+
+    <ManagedDir>$(GameDir)\Megastore Simulator_Data\Managed</ManagedDir>
+    <BepInExCore>$(GameDir)\BepInEx\core</BepInExCore>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Mod loader + patching (created when you install the BepInEx pack and run the game once) -->
+    <Reference Include="BepInEx">
+      <HintPath>$(BepInExCore)\BepInEx.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(BepInExCore)\0Harmony.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+
+    <!-- The game's own code — used both to call into it and to decompile/read in Rider -->
+    <Reference Include="Assembly-CSharp">
+      <HintPath>$(ManagedDir)\Assembly-CSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+
+    <!-- Steam transport (already shipped with the game) -->
+    <Reference Include="com.rlabrecque.steamworks.net">
+      <HintPath>$(ManagedDir)\com.rlabrecque.steamworks.net.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+
+    <!-- Unity engine pieces we use -->
+    <Reference Include="UnityEngine">
+      <HintPath>$(ManagedDir)\UnityEngine.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(ManagedDir)\UnityEngine.CoreModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Unity.InputSystem">
+      <HintPath>$(ManagedDir)\Unity.InputSystem.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <!-- After a successful build, drop the DLL straight into BepInEx/plugins so testing is one step. -->
+  <Target Name="CopyToPlugins" AfterTargets="Build">
+    <MakeDir Directories="$(GameDir)\BepInEx\plugins" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(GameDir)\BepInEx\plugins" />
+    <Message Importance="high" Text="==> Copied $(AssemblyName).dll into BepInEx/plugins. Launch the game to test." />
+  </Target>
+
+</Project>
