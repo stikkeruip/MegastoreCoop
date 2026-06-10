@@ -21,7 +21,7 @@ namespace MegastoreCoop.Net.Core
         /// into the BepInEx metadata, and the Step 2 handshake gate compares it between peers.
         /// (It lives here, not in Plugin.cs, so the core never depends on the entry point.)
         /// </summary>
-        public const string ModVersion = "0.4.0";
+        public const string ModVersion = "0.5.0";
     }
 
     /// <summary>

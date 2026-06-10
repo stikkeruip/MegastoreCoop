@@ -7,6 +7,7 @@ using MegastoreCoop.Net.Economy;
 using MegastoreCoop.Net.Modules;
 using MegastoreCoop.Net.Players;
 using MegastoreCoop.Net.SaveSync;
+using MegastoreCoop.Net.DayCycle;
 using UnityEngine;
 
 namespace MegastoreCoop.Tests
@@ -37,6 +38,7 @@ namespace MegastoreCoop.Tests
             TestVersionGate();
             TestAvatarStreaming();
             TestEconomySync();
+            TestTimeSync();
             TestSaveSync();
             TestModuleIsolation();
 
@@ -357,6 +359,100 @@ namespace MegastoreCoop.Tests
             thirdNet.Pump(0.016f);
             Assert(thirdEcon.Balance == 850f, "late joiner received the current balance via SendInitialState");
             Assert(thirdEcon.Applies == 1, "late joiner mirrored exactly once (single clean push, no spam)");
+        }
+
+        // ------------------------------------------------------------------ 3d-bis. SHARED CLOCK:
+        // the host's day + time-of-day stream down to the client; the client mirrors it and never
+        // advances time itself. The exact TimeModule the game runs, with a fake clock standing in
+        // for TimeManager.
+
+        private sealed class FakeTimeBridge : ITimeBridge
+        {
+            public int Day = 1;
+            public int Minute;        // whole minutes since 06:00
+            public bool HasClock = true;
+            public int Applies;       // how many times the host's clock was mirrored onto us
+
+            public bool TryReadClock(out int day, out int minute)
+            {
+                day = Day; minute = Minute;
+                return HasClock;
+            }
+
+            public void ApplyClock(int day, int minute)
+            {
+                Day = day; Minute = minute; Applies++;
+            }
+        }
+
+        private static void TestTimeSync()
+        {
+            Console.WriteLine("\n-- shared clock: host time streams down, client mirrors --");
+            lock (LogLines) LogLines.Clear();
+
+            var hub = new LoopbackHub();
+            var hostId = new PeerId(1111UL);
+            var clientId = new PeerId(2222UL);
+
+            var hostTime = new FakeTimeBridge { Day = 3, Minute = 120 };   // day 3, 08:00
+            var clientTime = new FakeTimeBridge { Day = 0, Minute = 0 };   // unknown until the host tells us
+
+            var hostSession = new LoopbackSession(hostId, "HostPlayer");
+            var hostNet = new NetManager(hub.CreateEndpoint(hostId), hostSession, MakeLog("HOST"));
+            hostNet.Modules.Add(new TimeModule(hostTime));
+            hostNet.Initialize();
+
+            var clientSession = new LoopbackSession(clientId, "ClientPlayer");
+            var clientNet = new NetManager(hub.CreateEndpoint(clientId), clientSession, MakeLog("CLIENT"));
+            clientNet.Modules.Add(new TimeModule(clientTime));
+            clientNet.Initialize();
+
+            hostSession.Host();
+            clientSession.SimulateEnterAsClient(hostId, "HostPlayer");
+            hostSession.SimulatePeerJoined(clientId, "ClientPlayer");   // host.OnPeerJoined -> SendInitialState
+
+            // Late-join push: the client learns the current clock before anything else.
+            clientNet.Pump(0.016f);
+            Assert(clientTime.Day == 3 && clientTime.Minute == 120,
+                   "late joiner received the current day+time via SendInitialState");
+
+            // The host's clock advances a minute (its DayRoutine ticked). Tick diffs and broadcasts.
+            hostNet.Pump(0.016f);          // establishes the host's last-sent baseline (re-sends 3,120)
+            clientNet.Pump(0.016f);
+            hostTime.Minute = 121;         // 08:01
+            hostNet.Pump(0.016f);
+            clientNet.Pump(0.016f);
+            Assert(clientTime.Day == 3 && clientTime.Minute == 121, "client followed the host one minute later");
+
+            // Throttle: with no clock change, the host must send nothing (no per-frame spam).
+            int before = clientTime.Applies;
+            hostNet.Pump(0.016f);          // clock unchanged -> no broadcast
+            clientNet.Pump(0.016f);
+            Assert(clientTime.Applies == before, "host stays silent when the minute hasn't changed (diff throttle)");
+
+            // Day rollover: the host starts a new day (dayCount++, clock resets to 06:00).
+            hostTime.Day = 4; hostTime.Minute = 0;
+            hostNet.Pump(0.016f);
+            clientNet.Pump(0.016f);
+            Assert(clientTime.Day == 4 && clientTime.Minute == 0, "client mirrored the day rollover");
+
+            // A client never moves the host's clock (pure consumer; no client->host intent exists).
+            int hostMinuteBefore = hostTime.Minute;
+            clientNet.Pump(0.016f);
+            Assert(hostTime.Minute == hostMinuteBefore, "client is a pure consumer — it sends nothing upstream");
+
+            // Late join #2: a third friend connects and is handed the current clock at once.
+            var thirdId = new PeerId(3333UL);
+            var thirdTime = new FakeTimeBridge { Day = 0, Minute = 0 };
+            var thirdSession = new LoopbackSession(thirdId, "ThirdPlayer");
+            var thirdNet = new NetManager(hub.CreateEndpoint(thirdId), thirdSession, MakeLog("THIRD"));
+            thirdNet.Modules.Add(new TimeModule(thirdTime));
+            thirdNet.Initialize();
+
+            thirdSession.SimulateEnterAsClient(hostId, "HostPlayer");
+            hostSession.SimulatePeerJoined(thirdId, "ThirdPlayer");
+            thirdNet.Pump(0.016f);
+            Assert(thirdTime.Day == 4 && thirdTime.Minute == 0, "second late joiner got the current clock too");
         }
 
         // ------------------------------------------------------------------ 3e. JOIN MY WORLD:

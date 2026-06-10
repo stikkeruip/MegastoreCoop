@@ -4,12 +4,14 @@ using HarmonyLib;
 using MegastoreCoop.Game;
 using MegastoreCoop.Game.Economy;
 using MegastoreCoop.Game.Save;
+using MegastoreCoop.Game.DayCycle;
 using MegastoreCoop.Net.Core;
 using MegastoreCoop.Net.Economy;
 using MegastoreCoop.Net.Modules;
 using MegastoreCoop.Net.Players;
 using MegastoreCoop.Net.SaveSync;
 using MegastoreCoop.Net.Session;
+using MegastoreCoop.Net.DayCycle;
 using MegastoreCoop.Net.Transport;
 using UnityEngine;
 using UnityEngine.InputSystem;
@@ -68,6 +70,11 @@ namespace MegastoreCoop
             var economy = new EconomyModule(new EconomyBridge());
             _net.Modules.Add(economy);
             MoneyPatches.Bind(economy);
+
+            // Shared clock — host streams the day + time-of-day; clients mirror it and (via TimePatches,
+            // a PatchAll-discovered Harmony patch — no Bind needed) suppress their own DayRoutine so the
+            // two clocks never fight. Second value-sync; SyncedValue<T> gets extracted from money + this.
+            _net.Modules.Add(new TimeModule(new TimeBridge()));
 
             _net.Initialize();
 
