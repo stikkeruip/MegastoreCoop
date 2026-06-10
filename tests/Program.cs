@@ -1,9 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using BepInEx.Logging;
 using MegastoreCoop.Net.Core;
+using MegastoreCoop.Net.Economy;
 using MegastoreCoop.Net.Modules;
 using MegastoreCoop.Net.Players;
+using MegastoreCoop.Net.SaveSync;
 using UnityEngine;
 
 namespace MegastoreCoop.Tests
@@ -33,6 +36,8 @@ namespace MegastoreCoop.Tests
             TestHandshakeOverLoopback();
             TestVersionGate();
             TestAvatarStreaming();
+            TestEconomySync();
+            TestSaveSync();
             TestModuleIsolation();
 
             Console.WriteLine(_failed == 0
@@ -259,6 +264,155 @@ namespace MegastoreCoop.Tests
 
             clientSession.Leave();
             Assert(clientView != null && clientView.Destroyed, "client bodies destroyed on session stop");
+        }
+
+        // ------------------------------------------------------------------ 3d. SHARED MONEY:
+        // client intents go up, the host's authoritative balance comes back down — the exact
+        // EconomyModule the game runs, with a fake economy standing in for EconomyManager.
+
+        private sealed class FakeEconomy : IEconomyBridge
+        {
+            public float Balance;
+            public int Applies;
+            public Action AfterApply;   // stands in for the Harmony postfix that fires after a real change
+
+            public float ReadBalance() => Balance;
+
+            public void ApplyDelta(float delta)
+            {
+                if (delta == 0f) return;
+                Balance += delta;
+                Applies++;
+                AfterApply?.Invoke();
+            }
+        }
+
+        private static void TestEconomySync()
+        {
+            Console.WriteLine("\n-- shared money: intents up, authoritative state down --");
+            lock (LogLines) LogLines.Clear();
+
+            var hub = new LoopbackHub();
+            var hostId = new PeerId(1111UL);
+            var clientId = new PeerId(2222UL);
+
+            var hostEcon = new FakeEconomy { Balance = 1000f };
+            var clientEcon = new FakeEconomy { Balance = 1000f };
+            var hostModule = new EconomyModule(hostEcon);
+            var clientModule = new EconomyModule(clientEcon);
+
+            // Model the Harmony postfix: after the REAL balance changes, the host broadcasts.
+            // (On a client this is a no-op — OnHostMoneyChanged guards on IsHost.)
+            hostEcon.AfterApply = () => hostModule.OnHostMoneyChanged();
+            clientEcon.AfterApply = () => clientModule.OnHostMoneyChanged();
+
+            var hostSession = new LoopbackSession(hostId, "HostPlayer");
+            var hostNet = new NetManager(hub.CreateEndpoint(hostId), hostSession, MakeLog("HOST"));
+            hostNet.Modules.Add(hostModule);
+            hostNet.Initialize();
+
+            var clientSession = new LoopbackSession(clientId, "ClientPlayer");
+            var clientNet = new NetManager(hub.CreateEndpoint(clientId), clientSession, MakeLog("CLIENT"));
+            clientNet.Modules.Add(clientModule);
+            clientNet.Initialize();
+
+            hostSession.Host();
+            clientSession.SimulateEnterAsClient(hostId, "HostPlayer");
+            hostSession.SimulatePeerJoined(clientId, "ClientPlayer");
+
+            // 1) The client sells an item worth +50. In game the Harmony prefix calls RequestDelta
+            //    and SKIPS the local change, so the client's own number must not move yet.
+            clientModule.RequestDelta(+50f);
+            Assert(clientEcon.Balance == 1000f,
+                   "client balance does NOT move on its own action (no optimistic mutation — anti-cheat)");
+
+            // Host receives the intent, applies it authoritatively, and broadcasts the new balance.
+            hostNet.Pump(0.016f);
+            Assert(hostEcon.Balance == 1050f, "host applied the client's +50 intent authoritatively");
+
+            // Client receives the authoritative state and mirrors it.
+            clientNet.Pump(0.016f);
+            Assert(clientEcon.Balance == 1050f, "client mirrored the host's balance after the round trip");
+
+            // 2) The host spends 200 locally (a daily bill). The postfix broadcasts; the client follows.
+            hostEcon.ApplyDelta(-200f);   // models the real RemoveSoftCurrency running on the host
+            Assert(hostEcon.Balance == 850f, "host local spend applied");
+            clientNet.Pump(0.016f);
+            Assert(clientEcon.Balance == 850f, "client mirrored the host's local spend");
+
+            // 3) Late join: a third friend connects; the host pushes the current balance at once.
+            var thirdId = new PeerId(3333UL);
+            var thirdEcon = new FakeEconomy { Balance = 0f };
+            var thirdModule = new EconomyModule(thirdEcon);
+            thirdEcon.AfterApply = () => thirdModule.OnHostMoneyChanged();
+
+            var thirdSession = new LoopbackSession(thirdId, "ThirdPlayer");
+            var thirdNet = new NetManager(hub.CreateEndpoint(thirdId), thirdSession, MakeLog("THIRD"));
+            thirdNet.Modules.Add(thirdModule);
+            thirdNet.Initialize();
+
+            thirdSession.SimulateEnterAsClient(hostId, "HostPlayer");
+            hostSession.SimulatePeerJoined(thirdId, "ThirdPlayer");   // host.OnPeerJoined → SendInitialState
+
+            thirdNet.Pump(0.016f);
+            Assert(thirdEcon.Balance == 850f, "late joiner received the current balance via SendInitialState");
+            Assert(thirdEcon.Applies == 1, "late joiner mirrored exactly once (single clean push, no spam)");
+        }
+
+        // ------------------------------------------------------------------ 3e. JOIN MY WORLD:
+        // the host snapshots its save and streams it in chunks; the client reassembles it
+        // byte-for-byte and loads it — proven with a fake save store, no game and no disk.
+
+        private sealed class FakeSaveBridge : ISaveBridge
+        {
+            public byte[] HostData;       // what the host "captures"
+            public byte[] LoadedData;     // what the client reassembled + loaded
+            public bool Restored;
+            public byte[] CaptureHostSave() => HostData;
+            public bool LoadJoinedWorld(byte[] data) { LoadedData = data; return true; }
+            public void RestoreAfterCoop() => Restored = true;
+        }
+
+        private static void TestSaveSync()
+        {
+            Console.WriteLine("\n-- join my world: host save streamed to the client --");
+            lock (LogLines) LogLines.Clear();
+
+            var hub = new LoopbackHub();
+            var hostId = new PeerId(1111UL);
+            var clientId = new PeerId(2222UL);
+
+            // A save larger than one chunk, with a recognisable pattern so reassembly is verifiable.
+            var save = new byte[10000];
+            for (int i = 0; i < save.Length; i++) save[i] = (byte)((i * 31 + 7) & 0xFF);
+
+            var hostBridge = new FakeSaveBridge { HostData = save };
+            var clientBridge = new FakeSaveBridge();
+
+            var hostSession = new LoopbackSession(hostId, "HostPlayer");
+            var hostNet = new NetManager(hub.CreateEndpoint(hostId), hostSession, MakeLog("HOST"));
+            hostNet.Modules.Add(new SaveSyncModule(hostBridge));
+            hostNet.Initialize();
+
+            var clientSession = new LoopbackSession(clientId, "ClientPlayer");
+            var clientNet = new NetManager(hub.CreateEndpoint(clientId), clientSession, MakeLog("CLIENT"));
+            clientNet.Modules.Add(new SaveSyncModule(clientBridge));
+            clientNet.Initialize();
+
+            hostSession.Host();
+            clientSession.SimulateEnterAsClient(hostId, "HostPlayer");
+            hostSession.SimulatePeerJoined(clientId, "ClientPlayer");   // host.OnPeerJoined -> SendInitialState -> chunks
+
+            for (int i = 0; i < 3; i++) clientNet.Pump(0.016f);          // drain the chunk stream
+
+            Assert(clientBridge.LoadedData != null, "client received and loaded the host's world");
+            Assert(clientBridge.LoadedData != null && clientBridge.LoadedData.Length == save.Length,
+                   "reassembled save is the right size (multi-chunk transfer)");
+            Assert(clientBridge.LoadedData != null && clientBridge.LoadedData.SequenceEqual(save),
+                   "reassembled save is byte-for-byte identical (chunking is lossless)");
+
+            clientSession.Leave();
+            Assert(clientBridge.Restored, "client cleaned up the coop slot on leave");
         }
 
         // ------------------------------------------------------------------ 4. module isolation

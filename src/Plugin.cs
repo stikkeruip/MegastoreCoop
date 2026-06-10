@@ -2,9 +2,13 @@ using BepInEx;
 using BepInEx.Logging;
 using HarmonyLib;
 using MegastoreCoop.Game;
+using MegastoreCoop.Game.Economy;
+using MegastoreCoop.Game.Save;
 using MegastoreCoop.Net.Core;
+using MegastoreCoop.Net.Economy;
 using MegastoreCoop.Net.Modules;
 using MegastoreCoop.Net.Players;
+using MegastoreCoop.Net.SaveSync;
 using MegastoreCoop.Net.Session;
 using MegastoreCoop.Net.Transport;
 using UnityEngine;
@@ -54,7 +58,17 @@ namespace MegastoreCoop
             _net = new NetManager(transport, lobby, Logger);
             _net.Modules.Add(new HandshakeModule());
             _net.Modules.Add(new AvatarModule(SampleLocalPlayer, RemoteAvatarBody.Create));
-            // _net.Modules.Add(new EconomyModule());    // future — one line, no core edits
+
+            // Join-my-world: on join, the host snapshots its save and streams it; the client loads
+            // it and spawns into the host's store. Added before economy so the world arrives first.
+            _net.Modules.Add(new SaveSyncModule(new SaveBridge()));
+
+            // Shared money — host-authoritative. The mirror raises the game's money event so the
+            // client HUD repaints (EconomyBridge), fixing the earlier "value synced but invisible" gap.
+            var economy = new EconomyModule(new EconomyBridge());
+            _net.Modules.Add(economy);
+            MoneyPatches.Bind(economy);
+
             _net.Initialize();
 
             // Attach to the game's ALREADY-RUNNING Steam session (never SteamAPI.Init ourselves).

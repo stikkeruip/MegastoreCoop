@@ -21,7 +21,7 @@ namespace MegastoreCoop.Net.Core
         /// into the BepInEx metadata, and the Step 2 handshake gate compares it between peers.
         /// (It lives here, not in Plugin.cs, so the core never depends on the entry point.)
         /// </summary>
-        public const string ModVersion = "0.2.0";
+        public const string ModVersion = "0.4.0";
     }
 
     /// <summary>
@@ -51,6 +51,9 @@ namespace MegastoreCoop.Net.Core
         public NetWriter Vec3(Vector3 v){ _w.Write(v.x); _w.Write(v.y); _w.Write(v.z); return this; }
         public NetWriter Quat(Quaternion q) { _w.Write(q.x); _w.Write(q.y); _w.Write(q.z); _w.Write(q.w); return this; }
 
+        /// <summary>Append raw bytes (no length prefix — write the count yourself first). For blobs like save transfers.</summary>
+        public NetWriter Bytes(byte[] v, int offset, int count) { _w.Write(v, offset, count); return this; }
+
         public byte[] ToArray() { _w.Flush(); return _ms.ToArray(); }
         public int Length => (int)_ms.Length;
     }
@@ -79,5 +82,8 @@ namespace MegastoreCoop.Net.Core
         public PeerId Peer()   => new PeerId(_r.ReadUInt64());
         public Vector3 Vec3()  => new Vector3(_r.ReadSingle(), _r.ReadSingle(), _r.ReadSingle());
         public Quaternion Quat() => new Quaternion(_r.ReadSingle(), _r.ReadSingle(), _r.ReadSingle(), _r.ReadSingle());
+
+        /// <summary>Read <paramref name="count"/> raw bytes (the matching write used Bytes()).</summary>
+        public byte[] Bytes(int count) => _r.ReadBytes(count);
     }
 }
