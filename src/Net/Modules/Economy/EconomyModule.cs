@@ -1,17 +1,20 @@
+using System;
 using MegastoreCoop.Net.Core;
 
 namespace MegastoreCoop.Net.Economy
 {
     /// <summary>
-    /// Shared money — the second synced system, and the first proof that "a feature is just
-    /// a new module": it claims its own message ids + handlers and reuses the authority rule,
-    /// the router, the serializer, and the late-join hook WITHOUT editing one line of
-    /// Net/Core, the transport, or the avatar module. (See ARCHITECTURE.md §6.)
+    /// Shared money — the first value-sync, now split along the line SyncedValue&lt;T&gt; drew
+    /// when it was extracted from this module + TimeModule (the rule-of-three step):
     ///
-    /// Wire protocol (range 0x0020–0x002F), both RELIABLE — money is not ephemeral the way a
-    /// position sample is; every change must arrive:
-    ///   MONEY_INTENT { delta:float }   client → host : "my game tried to change money by delta"
-    ///   MONEY_STATE  { balance:float } host → all    : "the authoritative balance is now X"
+    ///   • the STATE half (MONEY_STATE 0x0021, host → all, absolute balance) lives in a
+    ///     SyncedValue&lt;float&gt; — broadcast on change, host-guarded apply, late-join push;
+    ///   • the INTENT half (MONEY_INTENT 0x0020, client → host) stays HERE, because intents
+    ///     are deliberately not part of the helper — time has none, and future systems
+    ///     (stock, checkout) will need richer arbitration than a scalar forward.
+    ///
+    /// The wire is UNCHANGED: same two msg ids, same payloads (float delta / float balance),
+    /// so old and new builds stay compatible and ModVersion stays put.
     ///
     /// The authority rule, applied to money:
     ///   • A client NEVER moves its own balance. When its game tries to (sell an item, pay a
@@ -31,10 +34,20 @@ namespace MegastoreCoop.Net.Economy
         public const ushort MsgMoneyState  = 0x0021;   // host → all    : absolute balance
 
         private readonly IEconomyBridge _economy;
+        private readonly SyncedValue<float> _balance;
 
         public EconomyModule(IEconomyBridge economy)
         {
-            _economy = economy ?? throw new System.ArgumentNullException(nameof(economy));
+            _economy = economy ?? throw new ArgumentNullException(nameof(economy));
+            _balance = new SyncedValue<float>(
+                MsgMoneyState,
+                (out float v) => { v = _economy.ReadBalance(); return true; },   // money always exists
+                // Mirror the host by moving our balance the remaining distance to its number.
+                // Going through the real Add/Remove (inside ApplyDelta) is what refreshes the
+                // HUD. Each STATE is absolute, so any drift self-corrects on the next one.
+                v => _economy.ApplyDelta(v - _economy.ReadBalance()),
+                (w, v) => w.Float(v),                                            // exact bytes as before
+                r => r.Float());
         }
 
         public override string Name => "Economy";
@@ -42,8 +55,8 @@ namespace MegastoreCoop.Net.Economy
         public override void Init(INetContext ctx)
         {
             base.Init(ctx);
-            ctx.Router.Register(MsgMoneyIntent, OnIntent);
-            ctx.Router.Register(MsgMoneyState, OnState);
+            ctx.Router.Register(MsgMoneyIntent, OnIntent);   // the intent half stays hand-wired
+            _balance.Register(ctx);                          // the state half is the helper's
         }
 
         // ------------------------------------------------------- seam called by MoneyPatches
@@ -62,15 +75,12 @@ namespace MegastoreCoop.Net.Economy
         /// <summary>
         /// HOST side — called by the Harmony POSTFIX after the real balance changed, for any
         /// reason (the host's own sale, a daily cost, or an applied client intent). One funnel,
-        /// one broadcast: every peer converges on the host's number.
+        /// one broadcast: every peer converges on the host's number. (The event path of the
+        /// helper — the postfix IS the change detector, so no polling and no diff needed.)
         /// </summary>
-        public void OnHostMoneyChanged()
-        {
-            if (!Ctx.IsHost) return;
-            Ctx.Broadcast(new NetWriter(MsgMoneyState).Float(_economy.ReadBalance()));   // Reliable
-        }
+        public void OnHostMoneyChanged() => _balance.NotifyChanged(Ctx);
 
-        // ------------------------------------------------------- receive side
+        // ------------------------------------------------------- receive side (intents only)
 
         private void OnIntent(NetReader r, Peer sender)
         {
@@ -82,23 +92,12 @@ namespace MegastoreCoop.Net.Economy
             _economy.ApplyDelta(delta);
         }
 
-        private void OnState(NetReader r, Peer sender)
-        {
-            float balance = r.Float();
-
-            // Mirror the host by moving our balance the remaining distance to its number.
-            // Going through the real Add/Remove (inside ApplyDelta) is what refreshes the HUD.
-            // Each STATE is absolute, so any drift self-corrects on the next broadcast.
-            _economy.ApplyDelta(balance - _economy.ReadBalance());
-        }
-
         // ------------------------------------------------------- late join
 
         /// <summary>HOST ONLY: a newcomer needs the current balance before they touch anything.</summary>
-        public override void SendInitialState(Peer peer)
-        {
-            if (!Ctx.IsHost) return;
-            Ctx.SendTo(peer.Id, new NetWriter(MsgMoneyState).Float(_economy.ReadBalance()));
-        }
+        public override void SendInitialState(Peer peer) => _balance.SendInitialState(Ctx, peer.Id);
+
+        /// <summary>Forget the last broadcast balance so a fresh session starts clean.</summary>
+        public override void OnSessionStop() => _balance.Reset();
     }
 }

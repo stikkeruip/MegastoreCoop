@@ -1,13 +1,13 @@
+using System;
 using MegastoreCoop.Net.Core;
 
 namespace MegastoreCoop.Net.DayCycle
 {
     /// <summary>
-    /// Shared clock — the THIRD synced system and the second value-sync (after money). Per the
-    /// "rule of three" in the roadmap, money + this are the two concrete value-syncs we hand-write
-    /// before extracting a reusable SyncedValue&lt;T&gt; helper from them. Like every module it claims
-    /// its own message id, reuses the authority rule / router / serializer / late-join hook, and
-    /// edits nothing in Net/Core, the transport, or another module.
+    /// Shared clock — the second value-sync (after money), now thin wiring over
+    /// SyncedValue&lt;ClockState&gt;, the helper extracted from the two hand-written versions
+    /// (the roadmap's rule-of-three step). The wire is UNCHANGED: same msg id, same
+    /// payload (int day, int minute), so old and new builds stay compatible.
     ///
     /// (Namespace is DayCycle, NOT Time — see ITimeBridge for why. The type stays TimeModule.)
     ///
@@ -17,11 +17,11 @@ namespace MegastoreCoop.Net.DayCycle
     ///
     /// The authority rule, applied to time, is even simpler than money:
     ///   • The HOST simulates the clock exactly as in single-player (its DayRoutine advances it).
-    ///     Time is a *pollable* value, so the host needs NO Harmony hook to notice a change — Tick
-    ///     just diffs the clock each frame and broadcasts when the whole-minute or day moves.
+    ///     Time is a *pollable* value, so the host needs NO Harmony hook — the helper's PollTick
+    ///     diffs the clock each frame and broadcasts when the whole-minute or day moves.
     ///   • A CLIENT is a pure consumer: it never advances time (its own DayRoutine is suppressed by
     ///     TimePatches) and only moves its clock when a host STATE arrives. So, unlike money, there
-    ///     is no client→host intent at all.
+    ///     is no client→host intent at all — which is why nothing here exists beside the helper.
     ///
     /// Game-free: it speaks only ints and ITimeBridge, so the whole flow runs in the loopback
     /// harness (TestTimeSync) — no game, no Steam.
@@ -30,15 +30,34 @@ namespace MegastoreCoop.Net.DayCycle
     {
         public const ushort MsgTimeState = 0x0030;   // host → all : absolute (day, minute)
 
-        private readonly ITimeBridge _time;
+        /// <summary>The clock's canonical state: one (day, minute) pair fully defines the time.</summary>
+        private readonly struct ClockState : IEquatable<ClockState>
+        {
+            public readonly int Day;
+            public readonly int Minute;
+            public ClockState(int day, int minute) { Day = day; Minute = minute; }
+            public bool Equals(ClockState other) => Day == other.Day && Minute == other.Minute;
+            public override bool Equals(object obj) => obj is ClockState c && Equals(c);
+            public override int GetHashCode() => (Day * 1441) ^ Minute;
+        }
 
-        // Last clock the host broadcast, so we only send on a real change (the bandwidth throttle).
-        private int _lastDay = int.MinValue;
-        private int _lastMinute = int.MinValue;
+        private readonly ITimeBridge _time;
+        private readonly SyncedValue<ClockState> _clock;
 
         public TimeModule(ITimeBridge time)
         {
-            _time = time ?? throw new System.ArgumentNullException(nameof(time));
+            _time = time ?? throw new ArgumentNullException(nameof(time));
+            _clock = new SyncedValue<ClockState>(
+                MsgTimeState,
+                (out ClockState v) =>
+                {
+                    bool ok = _time.TryReadClock(out int day, out int minute);
+                    v = new ClockState(day, minute);
+                    return ok;                                   // false in menu/loading → helper waits
+                },
+                v => _time.ApplyClock(v.Day, v.Minute),          // client mirror → repaints HUD/sun
+                (w, v) => w.Int(v.Day).Int(v.Minute),            // exact bytes of the hand-written version
+                r => new ClockState(r.Int(), r.Int()));          // args evaluate left→right: day, minute
         }
 
         public override string Name => "Time";
@@ -46,57 +65,16 @@ namespace MegastoreCoop.Net.DayCycle
         public override void Init(INetContext ctx)
         {
             base.Init(ctx);
-            ctx.Router.Register(MsgTimeState, OnState);
+            _clock.Register(ctx);
         }
 
-        // ------------------------------------------------------- host: detect + broadcast
-
-        /// <summary>
-        /// HOST side — poll the clock and broadcast only when the visible minute or the day actually
-        /// changes. The diff makes this quiet (one tiny packet per game-minute) without any patch on
-        /// the game's time code. A no-op on clients (their clock is the host's, never their own).
-        /// </summary>
-        public override void Tick(float dt)
-        {
-            if (!Ctx.IsHost) return;
-            if (!_time.TryReadClock(out int day, out int minute)) return;   // no clock yet (menu/loading)
-            if (day == _lastDay && minute == _lastMinute) return;           // nothing visibly changed
-            _lastDay = day;
-            _lastMinute = minute;
-            Ctx.Broadcast(new NetWriter(MsgTimeState).Int(day).Int(minute)); // Reliable (default)
-        }
-
-        // ------------------------------------------------------- late join
+        /// <summary>HOST: poll + diff + broadcast, all inside the helper. No-op on clients.</summary>
+        public override void Tick(float dt) => _clock.PollTick(Ctx);
 
         /// <summary>HOST ONLY: a newcomer needs the current day/time before anything else makes sense.</summary>
-        public override void SendInitialState(Peer peer)
-        {
-            if (!Ctx.IsHost) return;
-            if (!_time.TryReadClock(out int day, out int minute)) return;
-            Ctx.SendTo(peer.Id, new NetWriter(MsgTimeState).Int(day).Int(minute));
-        }
-
-        // ------------------------------------------------------- receive side
-
-        private void OnState(NetReader r, Peer sender)
-        {
-            int day = r.Int();
-            int minute = r.Int();
-
-            // Authority guard: the host's clock is the only truth — never let an inbound STATE
-            // (a buggy or rogue client) move it. Only clients apply.
-            if (Ctx.IsHost) return;
-
-            _time.ApplyClock(day, minute);
-        }
-
-        // ------------------------------------------------------- cleanup
+        public override void SendInitialState(Peer peer) => _clock.SendInitialState(Ctx, peer.Id);
 
         /// <summary>Forget the last sent clock so a fresh session re-broadcasts from scratch.</summary>
-        public override void OnSessionStop()
-        {
-            _lastDay = int.MinValue;
-            _lastMinute = int.MinValue;
-        }
+        public override void OnSessionStop() => _clock.Reset();
     }
 }
